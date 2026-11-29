@@ -7,7 +7,7 @@
  *  - capteurs (température, humidité…)     → tuile avec valeur
  */
 
-const VERSION = "0.7.4";
+const VERSION = "0.8.0";
 
 const TOGGLE_DOMAINS = [
   "switch",
@@ -2408,6 +2408,683 @@ register({
   preview: true,
   documentationURL: "https://github.com/mrcouscous49-ui/glass-card",
 });
+
+/* ---------- Carte lampe (couleur, luminosité, chaud / froid) ---------- */
+
+// Dans un bloc : ses noms internes (STRINGS, STYLE…) ne gênent pas ceux des autres cartes.
+{
+const SEND_MS = 300; // Zigbee : une commande max toutes les 300 ms pendant un glissé
+const HOLD_AFTER_MS = 1500; // on ignore les retours de HA juste après un réglage (évite les sauts)
+
+const STRINGS = {
+  fr: {
+    entity: "Lampe",
+    name: "Nom (optionnel)",
+    icon: "Icône (optionnel)",
+    show_presets: "Boutons chaud / froid",
+    coolest: "Très froid",
+    cool: "Froid",
+    neutral: "Neutre",
+    warm: "Chaud",
+    warmest: "Très chaud",
+    blur: "Flou de l'arrière-plan",
+    opacity: "Opacité du verre",
+    on: "Allumée",
+    off: "Éteinte",
+    unavailable: "Indisponible",
+    brightness: "Luminosité",
+    temperature: "Chaud / froid",
+    required: "Glass Light Card : choisissez une lampe (option « entity »)",
+  },
+  en: {
+    entity: "Light",
+    name: "Name (optional)",
+    icon: "Icon (optional)",
+    show_presets: "Warm / cold buttons",
+    coolest: "Coolest",
+    cool: "Cool",
+    neutral: "Neutral",
+    warm: "Warm",
+    warmest: "Warmest",
+    blur: "Background blur",
+    opacity: "Glass opacity",
+    on: "On",
+    off: "Off",
+    unavailable: "Unavailable",
+    brightness: "Brightness",
+    temperature: "Warm / cold",
+    required: "Glass Light Card: pick a light (\"entity\" option)",
+  },
+};
+
+const tr = (hass, key) => {
+  const lang = (hass?.language || navigator.language || "en").slice(0, 2);
+  return (STRINGS[lang] || STRINGS.en)[key] || STRINGS.en[key] || key;
+};
+
+const esc = (s) =>
+  String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+
+// Teinte (0-360) + saturation (0-100) → RGB, luminosité pleine.
+const hsToRgb = (h, s) => {
+  s /= 100;
+  const f = (n) => {
+    const k = (n + h / 60) % 6;
+    return Math.round(255 * (1 - s * Math.max(0, Math.min(k, 4 - k, 1))));
+  };
+  return [f(5), f(3), f(1)];
+};
+
+// Température de couleur (K) → RGB approché (Tanner Helland).
+const kelvinToRgb = (k) => {
+  const t = k / 100;
+  const r = t <= 66 ? 255 : 329.7 * (t - 60) ** -0.1332;
+  const g = t <= 66 ? 99.47 * Math.log(t) - 161.12 : 288.12 * (t - 60) ** -0.0755;
+  const b = t >= 66 ? 255 : t <= 19 ? 0 : 138.52 * Math.log(t - 10) - 305.04;
+  return [r, g, b].map((v) => Math.round(clamp(v, 0, 255)));
+};
+
+const COLOR_MODES = ["hs", "xy", "rgb", "rgbw", "rgbww"];
+// Mêmes préréglages que Zigbee2MQTT (en mireds : 153 / 250 / 370 / 454 / 500),
+// ramenés dans la plage de la lampe ; « coolest » et « warmest » = ses extrêmes.
+const PRESETS = [
+  { key: "coolest", mired: 153 },
+  { key: "cool", mired: 250 },
+  { key: "neutral", mired: 370 },
+  { key: "warm", mired: 454 },
+  { key: "warmest", mired: 500 },
+];
+const presetKelvin = (p, caps) =>
+  p.key === "coolest" ? caps.max : p.key === "warmest" ? caps.min : clamp(Math.round(1e6 / p.mired), caps.min, caps.max);
+
+const STYLE = `
+  :host {
+    display: block;
+    height: 100%;
+    --gc-backdrop: blur(15px) saturate(1.3);
+    --gc-opacity: 0.1;
+    --light: 255, 214, 140;
+    container-type: inline-size;
+  }
+  ha-card {
+    position: relative;
+    height: 100%;
+    box-sizing: border-box;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    overflow: hidden;
+    color: #fff;
+    background: rgba(255, 255, 255, var(--gc-opacity)) !important;
+    backdrop-filter: var(--gc-backdrop);
+    -webkit-backdrop-filter: var(--gc-backdrop);
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    border-radius: 24px;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.15);
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    transition: background 0.3s ease, opacity 0.3s ease;
+  }
+  ha-card.on { background: rgba(255, 255, 255, calc(var(--gc-opacity) + 0.08)) !important; }
+  ha-card.unavailable { opacity: 0.5; }
+  ha-card.unavailable .body { pointer-events: none; }
+  [hidden] { display: none !important; }
+
+  /* En-tête : icône, nom, état, interrupteur */
+  .top { display: flex; align-items: center; gap: 12px; }
+  .icon {
+    width: 42px;
+    height: 42px;
+    flex: none;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    color: rgba(255, 255, 255, 0.9);
+    background: rgba(255, 255, 255, 0.15);
+    --mdc-icon-size: 24px;
+    transition: background 0.3s ease, color 0.3s ease, box-shadow 0.3s ease;
+  }
+  .on .icon {
+    color: rgb(var(--light));
+    background: rgba(var(--light), 0.22);
+    box-shadow: 0 0 18px rgba(var(--light), 0.45);
+  }
+  .title { flex: 1; min-width: 0; }
+  .name { font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .state { font-size: 12px; color: rgba(255, 255, 255, 0.7); white-space: nowrap; }
+  .switch {
+    position: relative;
+    width: 51px;
+    height: 31px;
+    flex: none;
+    border-radius: 16px;
+    cursor: pointer;
+    background: rgba(255, 255, 255, 0.25);
+    transition: background 0.25s ease;
+  }
+  .knob {
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 27px;
+    height: 27px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+    transition: transform 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+  }
+  .on .switch { background: rgb(52, 199, 89); } /* vert iOS, comme Glass Card */
+  .on .knob { transform: translateX(20px); }
+
+  /* Réglages : roue + deux barres verticales */
+  .body {
+    display: flex;
+    align-items: stretch;
+    justify-content: center;
+    gap: 14px;
+    transition: opacity 0.3s ease;
+  }
+  ha-card:not(.on) .body { opacity: 0.55; }
+  .wheel {
+    position: relative;
+    flex: 0 1 190px;
+    aspect-ratio: 1;
+    min-width: 120px;
+    border-radius: 50%;
+    cursor: pointer;
+    touch-action: none;
+    background:
+      radial-gradient(circle closest-side, #fff, rgba(255, 255, 255, 0) 100%),
+      conic-gradient(red, yellow, lime, cyan, blue, magenta, red);
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.25), 0 6px 24px rgba(0, 0, 0, 0.2);
+  }
+  .wheel.dim { filter: saturate(0.35) brightness(0.9); }
+  .dot {
+    position: absolute;
+    width: 22px;
+    height: 22px;
+    margin: -14px 0 0 -14px;
+    border-radius: 50%;
+    border: 3px solid #fff;
+    background: rgb(var(--dot, 255, 255, 255));
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+    pointer-events: none;
+  }
+  .bars { display: flex; gap: 10px; }
+  .bar {
+    position: relative;
+    width: 52px;
+    min-height: 120px;
+    border-radius: 18px;
+    overflow: hidden;
+    cursor: pointer;
+    touch-action: none;
+    background: rgba(255, 255, 255, 0.15);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18);
+  }
+  .fill {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: rgb(var(--light));
+    box-shadow: 0 0 18px rgba(var(--light), 0.5);
+  }
+  .bar.temp { background: linear-gradient(to top, rgb(255, 160, 70), rgb(255, 236, 214) 55%, rgb(200, 225, 255)); }
+  .bar.temp.dim { filter: saturate(0.35) brightness(0.9); }
+  .line {
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    height: 6px;
+    margin-top: -3px;
+    border-radius: 3px;
+    background: #fff;
+    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.35);
+  }
+  .bar ha-icon {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 10px;
+    margin: auto;
+    width: 22px;
+    --mdc-icon-size: 22px;
+    color: #fff;
+    filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.45));
+    pointer-events: none;
+  }
+  .bar.temp ha-icon { color: rgba(60, 40, 20, 0.75); filter: none; }
+  .pct {
+    position: absolute;
+    top: 10px;
+    left: 0;
+    right: 0;
+    text-align: center;
+    font-size: 12px;
+    font-weight: 600;
+    color: #fff;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+    pointer-events: none;
+  }
+
+  /* Préréglages chaud / froid : une ligne segmentée façon iOS */
+  .presets {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 16px;
+    background: rgba(255, 255, 255, 0.1);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18);
+  }
+  .presets button {
+    min-width: 0;
+    min-height: 30px;
+    padding: 2px 1px;
+    border: 0;
+    border-radius: 13px;
+    cursor: pointer;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.15;
+    color: rgba(255, 255, 255, 0.85);
+    background: transparent;
+    transition: transform 0.15s ease, background 0.2s ease, color 0.2s ease, box-shadow 0.2s ease;
+  }
+  .presets button.active {
+    color: #1c1f14;
+    background: rgb(var(--k));
+    box-shadow: 0 0 14px rgba(var(--k), 0.45);
+  }
+  .presets button:active { transform: scale(0.95); }
+  @media (hover: hover) {
+    .presets button:not(.active):hover { background: rgba(255, 255, 255, 0.12); }
+  }
+
+  @container (max-width: 300px) {
+    ha-card { padding: 12px; gap: 12px; }
+    .bar { width: 44px; }
+    .bars { gap: 8px; }
+    .body { gap: 10px; }
+    .presets button { font-size: 11px; padding: 2px 1px; }
+  }
+`;
+
+class GlassLightCard extends HTMLElement {
+  static getConfigElement() {
+    return document.createElement("glass-light-card-editor");
+  }
+
+  static getStubConfig(hass) {
+    const light = Object.keys(hass?.states || {}).find((id) => id.startsWith("light."));
+    return { entity: light || "" };
+  }
+
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._local = {}; // valeurs en cours de réglage (prioritaires sur l'état HA)
+    this._timers = {};
+  }
+
+  setConfig(config) {
+    if (!config?.entity) throw new Error(tr(this._hass, "required"));
+    this._config = { show_presets: true, ...config };
+    this._built = false;
+    this._update();
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    this._update();
+  }
+
+  getCardSize() {
+    return 5;
+  }
+
+  getGridOptions() {
+    return { columns: 12, rows: "auto", min_columns: 6 };
+  }
+
+  get _stateObj() {
+    return this._hass?.states?.[this._config?.entity];
+  }
+
+  // Ce que la lampe sait faire.
+  _caps(st) {
+    const modes = st?.attributes?.supported_color_modes || [];
+    return {
+      color: modes.some((m) => COLOR_MODES.includes(m)),
+      temp: modes.includes("color_temp") || modes.includes("rgbww"),
+      dim: modes.some((m) => m !== "onoff"),
+      min: Number(st?.attributes?.min_color_temp_kelvin) || 2000,
+      max: Number(st?.attributes?.max_color_temp_kelvin) || 6500,
+    };
+  }
+
+  _build(caps) {
+    const c = this._config;
+    const presets = caps.temp
+      ? PRESETS.map((p, i) => {
+          const k = presetKelvin(p, caps);
+          return `<button data-i="${i}" data-k="${k}" style="--k: ${kelvinToRgb(k)}">${esc(tr(this._hass, p.key))}</button>`;
+        })
+      : [];
+    this.shadowRoot.innerHTML = `
+      <style>${STYLE}</style>
+      <ha-card>
+        <div class="top">
+          <div class="icon"><ha-icon></ha-icon></div>
+          <div class="title"><div class="name"></div><div class="state"></div></div>
+          <div class="switch" role="switch" tabindex="0"><div class="knob"></div></div>
+        </div>
+        <div class="body" ${caps.color || caps.temp || caps.dim ? "" : "hidden"}>
+          <div class="wheel" ${caps.color ? "" : "hidden"}><div class="dot"></div></div>
+          <div class="bars">
+            <div class="bar bright" ${caps.dim ? "" : "hidden"} title="${esc(tr(this._hass, "brightness"))}">
+              <div class="fill"></div><div class="pct"></div><ha-icon icon="mdi:brightness-6"></ha-icon>
+            </div>
+            <div class="bar temp" ${caps.temp ? "" : "hidden"} title="${esc(tr(this._hass, "temperature"))}">
+              <div class="line"></div><ha-icon icon="mdi:thermometer"></ha-icon>
+            </div>
+          </div>
+        </div>
+        <div class="presets" ${c.show_presets !== false && presets.length ? "" : "hidden"}>${presets.join("")}</div>
+      </ha-card>`;
+    const $ = (s) => this.shadowRoot.querySelector(s);
+    this.$ = {
+      card: $("ha-card"),
+      icon: $(".icon ha-icon"),
+      name: $(".name"),
+      state: $(".state"),
+      body: $(".body"),
+      wheel: $(".wheel"),
+      dot: $(".dot"),
+      fill: $(".fill"),
+      pct: $(".pct"),
+      temp: $(".bar.temp"),
+      line: $(".line"),
+      presets: [...this.shadowRoot.querySelectorAll(".presets button")],
+    };
+
+    $(".switch").addEventListener("click", () => this._call("toggle"));
+    $(".switch").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        this._call("toggle");
+      }
+    });
+    $(".icon").addEventListener("click", () =>
+      this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: c.entity }, bubbles: true, composed: true }))
+    );
+    this._drag(this.$.wheel, (e) => this._onWheel(e));
+    this._drag($(".bar.bright"), (e, el) => this._onBar(e, el, "brightness"));
+    this._drag(this.$.temp, (e, el) => this._onBar(e, el, "kelvin"));
+    $(".presets").addEventListener("click", (e) => {
+      const k = Number(e.target.closest("button")?.dataset.k);
+      if (k) this._set("kelvin", k, true);
+    });
+    this._caps_key = JSON.stringify(caps);
+    this._built = true;
+  }
+
+  // Glisser à la souris ou au doigt ; la dernière valeur part au relâchement.
+  _drag(el, handler) {
+    el.addEventListener("pointerdown", (e) => {
+      if (e.button) return;
+      el.setPointerCapture(e.pointerId);
+      handler(e, el);
+      const move = (ev) => handler(ev, el);
+      const up = () => {
+        el.removeEventListener("pointermove", move);
+        el.removeEventListener("pointerup", up);
+        el.removeEventListener("pointercancel", up);
+        this._flush();
+      };
+      el.addEventListener("pointermove", move);
+      el.addEventListener("pointerup", up);
+      el.addEventListener("pointercancel", up);
+    });
+  }
+
+  _onWheel(e) {
+    const r = this.$.wheel.getBoundingClientRect();
+    const x = e.clientX - (r.left + r.width / 2);
+    const y = e.clientY - (r.top + r.height / 2);
+    // 0° en haut, sens des aiguilles d'une montre (comme conic-gradient).
+    const hue = (Math.atan2(x, -y) * 180) / Math.PI;
+    const sat = clamp((Math.hypot(x, y) / (r.width / 2)) * 100, 0, 100);
+    this._set("hs", [Math.round((hue + 360) % 360), Math.round(sat)]);
+  }
+
+  _onBar(e, el, key) {
+    const r = el.getBoundingClientRect();
+    const f = clamp(1 - (e.clientY - r.top) / r.height, 0, 1);
+    if (key === "brightness") this._set("brightness", Math.max(1, Math.round(f * 100)));
+    else {
+      const { min, max } = this._caps(this._stateObj);
+      // Bas = chaud, haut = froid.
+      this._set("kelvin", Math.round(min + f * (max - min)));
+    }
+  }
+
+  // Met à jour l'affichage tout de suite et envoie à HA au plus toutes les SEND_MS.
+  _set(key, value, now = false) {
+    if (key === "hs") delete this._local.kelvin;
+    if (key === "kelvin") delete this._local.hs;
+    this._local[key] = value;
+    this._local.until = Date.now() + 60000; // tant qu'on glisse
+    this._pending = key;
+    this._render();
+    if (now) return this._flush();
+    if (!this._timers.send) {
+      this._send();
+      this._timers.send = setTimeout(() => {
+        this._timers.send = null;
+        if (this._dirty) this._send();
+      }, SEND_MS);
+    } else this._dirty = true;
+  }
+
+  _flush() {
+    clearTimeout(this._timers.send);
+    this._timers.send = null;
+    this._send();
+    this._local.until = Date.now() + HOLD_AFTER_MS;
+    clearTimeout(this._timers.release);
+    this._timers.release = setTimeout(() => {
+      this._local = {};
+      this._lastSent = null;
+      this._render();
+    }, HOLD_AFTER_MS);
+  }
+
+  _send() {
+    this._dirty = false;
+    const key = this._pending;
+    if (!key) return;
+    const v = this._local[key];
+    const sig = `${key}:${v}`;
+    if (sig === this._lastSent) return; // même valeur déjà envoyée
+    this._lastSent = sig;
+    const data = {};
+    if (key === "brightness") data.brightness_pct = v;
+    if (key === "hs") data.hs_color = v;
+    if (key === "kelvin") data.color_temp_kelvin = v;
+    this._call("turn_on", data);
+  }
+
+  _call(service, data = {}) {
+    if (service === "toggle") this._lastSent = null;
+    this._hass?.callService("light", service, { entity_id: this._config.entity, ...data });
+  }
+
+  _update() {
+    if (!this._config || !this._hass) return;
+    const st = this._stateObj;
+    const caps = this._caps(st);
+    if (!this._built || this._caps_key !== JSON.stringify(caps)) this._build(caps);
+    const blur = Number(this._config.blur ?? 15);
+    this.style.setProperty("--gc-backdrop", blur > 0 ? `blur(${blur}px) saturate(1.3)` : "none");
+    this.style.setProperty("--gc-opacity", String(Number(this._config.opacity ?? 10) / 100));
+    if (this._local.until && Date.now() > this._local.until) this._local = {};
+    this._render();
+  }
+
+  _render() {
+    if (!this.$) return;
+    const st = this._stateObj;
+    const a = st?.attributes || {};
+    const caps = this._caps(st);
+    const L = this._local;
+    const unavailable = !st || st.state === "unavailable" || st.state === "unknown";
+    const on = st?.state === "on";
+
+    const bright = L.brightness ?? (on && a.brightness != null ? Math.round((a.brightness / 255) * 100) : on ? 100 : 0);
+    const tempMode = L.kelvin != null || (L.hs == null && a.color_mode === "color_temp");
+    const kelvin = L.kelvin ?? a.color_temp_kelvin ?? Math.round((caps.min + caps.max) / 2);
+    const hs = L.hs ?? a.hs_color ?? [30, 60];
+
+    // Couleur de la lampe, utilisée pour l'icône, l'interrupteur et la barre de luminosité.
+    let rgb = tempMode ? kelvinToRgb(kelvin) : L.hs ? hsToRgb(...hs) : a.rgb_color || hsToRgb(...hs);
+    if (!caps.color && !caps.temp) rgb = [255, 214, 140];
+    // Couleurs trop pâles : on les teinte un peu pour qu'elles restent visibles sur le verre.
+    const light = rgb.map((v) => Math.round(v * 0.92));
+    this.style.setProperty("--light", light.join(", "));
+
+    const $ = this.$;
+    $.card.classList.toggle("on", on);
+    $.card.classList.toggle("unavailable", unavailable);
+    $.icon.setAttribute("icon", this._config.icon || a.icon || (on ? "mdi:lightbulb-on" : "mdi:lightbulb"));
+    $.name.textContent = this._config.name || a.friendly_name || this._config.entity;
+    $.state.textContent = unavailable
+      ? tr(this._hass, "unavailable")
+      : on
+        ? `${tr(this._hass, "on")}${caps.dim ? ` · ${bright} %` : ""}`
+        : tr(this._hass, "off");
+
+    // Roue : angle = teinte, distance au centre = saturation.
+    const ang = (hs[0] * Math.PI) / 180;
+    const rad = clamp(hs[1], 0, 100) / 2;
+    $.dot.style.left = `${50 + rad * Math.sin(ang)}%`;
+    $.dot.style.top = `${50 - rad * Math.cos(ang)}%`;
+    $.dot.style.setProperty("--dot", hsToRgb(...hs).join(", "));
+    $.dot.hidden = tempMode;
+    $.wheel.classList.toggle("dim", tempMode);
+
+    $.fill.style.height = `${bright}%`;
+    $.pct.textContent = `${bright} %`;
+
+    const f = clamp((kelvin - caps.min) / (caps.max - caps.min || 1), 0, 1);
+    $.line.style.top = `${(1 - f) * 100}%`;
+    $.line.hidden = !tempMode;
+    $.temp.classList.toggle("dim", !tempMode);
+    // Préréglage actif : le plus proche de la température actuelle (à 4 % près).
+    for (const b of $.presets) {
+      const k = Number(b.dataset.k);
+      b.classList.toggle("active", on && tempMode && Math.abs(k - kelvin) / k < 0.04);
+    }
+  }
+}
+
+/* ---------- Éditeur visuel ---------- */
+
+const SCHEMA = [
+  { name: "entity", selector: { entity: { domain: "light" } } },
+  {
+    type: "grid",
+    name: "",
+    schema: [
+      { name: "name", selector: { text: {} } },
+      { name: "icon", selector: { icon: {} } },
+    ],
+  },
+  { name: "show_presets", selector: { boolean: {} } },
+  {
+    type: "grid",
+    name: "",
+    schema: [
+      { name: "blur", selector: { number: { min: 0, max: 40, step: 1, mode: "slider", unit_of_measurement: "px" } } },
+      { name: "opacity", selector: { number: { min: 0, max: 50, step: 1, mode: "slider", unit_of_measurement: "%" } } },
+    ],
+  },
+];
+
+class GlassLightCardEditor extends HTMLElement {
+  setConfig(config) {
+    this._config = config;
+    this._render();
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    this._render();
+  }
+
+  connectedCallback() {
+    this._ensureHaForm().then(() => this._render());
+  }
+
+  // ha-form n'est chargé par HA qu'à l'ouverture d'un éditeur natif : on force son chargement.
+  async _ensureHaForm() {
+    if (customElements.get("ha-form")) return;
+    try {
+      const helpers = await window.loadCardHelpers?.();
+      const card = await helpers?.createCardElement({ type: "entities", entities: [] });
+      await card?.constructor?.getConfigElement?.();
+    } catch (e) {
+      /* ignoré */
+    }
+  }
+
+  _render() {
+    if (!this._hass || !this._config || !customElements.get("ha-form")) return;
+    if (!this._form) {
+      this._form = document.createElement("ha-form");
+      this._form.addEventListener("value-changed", (ev) => {
+        ev.stopPropagation();
+        const config = { ...ev.detail.value };
+        for (const k of Object.keys(config)) {
+          if (config[k] === "" || config[k] === null || config[k] === undefined) delete config[k];
+        }
+        if (config.show_presets === true) delete config.show_presets;
+        if (config.blur === 15) delete config.blur;
+        if (config.opacity === 10) delete config.opacity;
+        this._config = config;
+        this.dispatchEvent(new CustomEvent("config-changed", { detail: { config }, bubbles: true, composed: true }));
+      });
+      this.appendChild(this._form);
+    }
+    this._form.hass = this._hass;
+    this._form.data = { show_presets: true, blur: 15, opacity: 10, ...this._config };
+    this._form.schema = SCHEMA;
+    this._form.computeLabel = (s) => tr(this._hass, s.name);
+  }
+}
+
+/* ---------- Enregistrement ---------- */
+
+if (!customElements.get("glass-light-card")) customElements.define("glass-light-card", GlassLightCard);
+if (!customElements.get("glass-light-card-editor")) customElements.define("glass-light-card-editor", GlassLightCardEditor);
+
+register({
+  type: "glass-light-card",
+  name: "Glass Light Card",
+  description: "Lampe en verre : couleur, luminosité et blanc chaud / froid dans une seule carte.",
+  preview: true,
+  documentationURL: "https://github.com/mrcouscous49-ui/glass-card",
+});
+}
 
 window.customBadges = window.customBadges || [];
 if (!window.customBadges.some((b) => b.type === "glass-members-badge")) {

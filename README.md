@@ -9,6 +9,7 @@ Des cartes **glassmorphism** pour Home Assistant : effet verre dépoli, coins ar
 | `glass-card` | Une tuile : interrupteur, lumière, capteur… |
 | `glass-grid-card` · `glass-grid-1-card` · `glass-grid-3-card` | Tuiles carrées regroupées (2, 1 ou 3 colonnes), titre optionnel |
 | `glass-thermostat-card` | Thermostat natif habillé en verre, avec pastille d'état |
+| `glass-light-card` | Lampe : couleur, luminosité et blanc chaud / froid dans une seule carte |
 | `glass-clock-card` | Heure, date et fête du jour |
 | `glass-media-card` | Lecteur média : pochette floutée, volume façon Apple |
 | `glass-weather-card` | Météo façon Apple : maintenant, heure par heure, semaine |
@@ -161,6 +162,39 @@ show_modes: true
 | `entity` | string | **obligatoire** | Une entité `climate.*` |
 | `name` | string | nom de l'entité | Nom affiché |
 | `show_modes` | booléen | `true` | Boutons de mode sous le cadran (chauffage, arrêt…) |
+| `blur`, `opacity` | | `15`, `10` | Comme pour les autres cartes |
+
+## Glass Light Card
+
+Une lampe en verre avec tous ses réglages dans une seule carte : **roue de couleur**, **luminosité** et **blanc chaud / froid**, plus les préréglages de Zigbee2MQTT (très froid → très chaud).
+
+![Glass Light Card](images/light.png)
+
+```yaml
+type: custom:glass-light-card
+entity: light.chambre
+```
+
+Il suffit de choisir la lampe : la carte s'adapte à ce qu'elle sait faire.
+
+| Lampe | Ce qui s'affiche |
+|---|---|
+| Couleur (RGB) | roue de couleur, luminosité, chaud / froid |
+| Blanc réglable | luminosité, chaud / froid |
+| Variateur simple | luminosité |
+| Ampoule on / off | interrupteur seul |
+
+- **Roue** : le tour choisit la couleur, la distance au centre l'intensité (centre = blanc).
+- **Barres** : on glisse ou on clique. Pendant un glissé, une commande part au plus toutes les 300 ms pour ne pas saturer le réseau Zigbee, et la dernière au relâchement.
+- Le mode actif ressort : en couleur, la barre chaud / froid est grisée ; en blanc, c'est la roue. Le préréglage le plus proche de la température actuelle s'allume.
+- L'icône prend la couleur de la lumière ; un appui dessus ouvre la fenêtre de détail.
+
+| Option | Type | Défaut | Description |
+|---|---|---|---|
+| `entity` | string | **obligatoire** | Une entité `light.*` |
+| `name` | string | nom de l'entité | Nom affiché |
+| `icon` | string | icône de l'entité | Ex. `mdi:lamp` |
+| `show_presets` | booléen | `true` | Boutons très froid / froid / neutre / chaud / très chaud |
 | `blur`, `opacity` | | `15`, `10` | Comme pour les autres cartes |
 
 ## Glass Clock Card
