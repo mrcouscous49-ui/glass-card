@@ -7,7 +7,7 @@
  *  - capteurs (température, humidité…)     → tuile avec valeur
  */
 
-const VERSION = "0.9.0";
+const VERSION = "0.10.0";
 
 const TOGGLE_DOMAINS = [
   "switch",
@@ -45,6 +45,16 @@ const STRINGS = {
     pellet_entity: "Capteur de niveau de granulés",
     pellet_max: "Valeur quand le réservoir est plein (si le capteur n'est pas en %)",
     pellet: "Granulés",
+    pellet_warn: "Seuil orange (%)",
+    pellet_low: "Seuil rouge (%)",
+    pellet_color_ok: "Couleur niveau correct",
+    pellet_color_warn: "Couleur niveau moyen",
+    pellet_color_low: "Couleur niveau bas",
+    pellet_notify: "Envoyer une notification à",
+    pellet_notify_below: "Notifier sous (%)",
+    notify_ha: "Notification dans Home Assistant",
+    notify_title: "Granulés bas",
+    notify_message: "Il reste {level} de granulés dans {name}. Pensez à remplir le bac.",
     st_off: "Éteint",
     st_heating: "En chauffe",
     st_cooling: "Refroidit",
@@ -100,6 +110,16 @@ const STRINGS = {
     pellet_entity: "Pellet level sensor",
     pellet_max: "Value when the hopper is full (if the sensor is not in %)",
     pellet: "Pellets",
+    pellet_warn: "Orange threshold (%)",
+    pellet_low: "Red threshold (%)",
+    pellet_color_ok: "Colour when level is fine",
+    pellet_color_warn: "Colour when level is medium",
+    pellet_color_low: "Colour when level is low",
+    pellet_notify: "Send a notification to",
+    pellet_notify_below: "Notify below (%)",
+    notify_ha: "Home Assistant notification",
+    notify_title: "Pellets running low",
+    notify_message: "{name} has {level} of pellets left. Time to refill the hopper.",
     st_off: "Off",
     st_heating: "Heating",
     st_cooling: "Cooling",
@@ -800,8 +820,37 @@ const THERMO_HOST_STYLE = `
   }
 `;
 
-// Couleur de la jauge selon le niveau : vert, orange, rouge.
-const pelletColor = (pct) => (pct > 40 ? [52, 199, 89] : pct > 15 ? [255, 159, 10] : [255, 69, 58]);
+// Jauge de granulés : seuils et couleurs par défaut, réglables carte par carte.
+const PELLET_DEFAULTS = {
+  pellet_warn: 40,
+  pellet_low: 15,
+  pellet_color_ok: [52, 199, 89],
+  pellet_color_warn: [255, 159, 10],
+  pellet_color_low: [255, 69, 58],
+  pellet_notify_below: 20,
+};
+const pelletCfg = (cfg) => {
+  const out = { ...PELLET_DEFAULTS };
+  for (const k of Object.keys(PELLET_DEFAULTS)) if (cfg[k] !== undefined && cfg[k] !== null) out[k] = cfg[k];
+  return out;
+};
+const pelletColor = (pct, p) =>
+  pct > Number(p.pellet_warn) ? p.pellet_color_ok : pct > Number(p.pellet_low) ? p.pellet_color_warn : p.pellet_color_low;
+
+// Services de notification proposés : téléphones (mobile_app_…), groupes, etc.
+const pelletAutomationPath = (entity) => `config/automation/config/glass_pellet_${entity.replace(/\W/g, "_")}`;
+
+const notifyTargets = (hass) =>
+  Object.keys(hass?.services?.notify || {})
+    .filter((s) => !["notify", "send_message", "persistent_notification"].includes(s))
+    .sort();
+
+// Petite empreinte de texte, pour savoir si l'automatisation est à jour.
+const hashOf = (str) => {
+  let h = 0;
+  for (let i = 0; i < str.length; i++) h = (Math.imul(31, h) + str.charCodeAt(i)) | 0;
+  return (h >>> 0).toString(36);
+};
 
 // Injecté dans le shadow DOM de la carte thermostat native.
 const THERMO_INNER_CSS = `
@@ -984,11 +1033,77 @@ class GlassThermostatCard extends HTMLElement {
     const max = Number(cfg.pellet_max) || 100;
     const ok = st && Number.isFinite(raw);
     const pct = ok ? Math.round(Math.min(100, Math.max(0, unit === "%" ? raw : (raw / max) * 100))) : 0;
-    this._pellet.style.setProperty("--pellet", pelletColor(pct).join(", "));
+    const p = pelletCfg(cfg);
+    this._pellet.style.setProperty("--pellet", pelletColor(pct, p).join(", "));
     this._pellet.querySelector(".level").style.height = `${pct}%`;
     this._pellet.querySelector(".pct").textContent = ok ? `${pct} %` : "—";
-    this._pellet.classList.toggle("low", ok && pct <= 15);
+    this._pellet.classList.toggle("low", ok && pct <= Number(p.pellet_low));
     this._pellet.title = `${tr(this._hass, "pellet")} : ${ok ? `${pct} %` : "—"}`;
+    this._syncNotify();
+  }
+
+  set preview(v) {
+    this._preview = v;
+  }
+
+  // La notification est une vraie automatisation Home Assistant, créée et tenue à jour par la carte :
+  // elle fonctionne même quand personne n'a le tableau de bord ouvert.
+  _notifyAutomation() {
+    const cfg = this._config;
+    const targets = (Array.isArray(cfg.pellet_notify) ? cfg.pellet_notify : cfg.pellet_notify ? [cfg.pellet_notify] : []).filter(Boolean);
+    if (cfg.show_pellet === false || !cfg.pellet_entity || !targets.length) return null;
+    const p = pelletCfg(cfg);
+    const st = this._hass.states[cfg.pellet_entity];
+    const unit = st?.attributes?.unit_of_measurement;
+    const pctMode = unit === "%" || !cfg.pellet_max;
+    const below = pctMode ? Number(p.pellet_notify_below) : (Number(p.pellet_notify_below) * Number(cfg.pellet_max)) / 100;
+    const stove = cfg.name || this._hass.states[cfg.entity]?.attributes?.friendly_name || cfg.entity;
+    const level = pctMode
+      ? `{{ states('${cfg.pellet_entity}') | float(0) | round(0) }} %`
+      : `{{ (states('${cfg.pellet_entity}') | float(0) / ${Number(cfg.pellet_max)} * 100) | round(0) }} %`;
+    const title = tr(this._hass, "notify_title");
+    const message = tr(this._hass, "notify_message").replace("{level}", level).replace("{name}", stove);
+    const actions = targets.map((t) =>
+      t === "persistent_notification"
+        ? { action: "persistent_notification.create", data: { title, message, notification_id: `glass_pellet_${cfg.pellet_entity}` } }
+        : { action: `notify.${t}`, data: { title, message } }
+    );
+    const body = {
+      alias: `Glass Card · ${title} (${stove})`,
+      mode: "single",
+      triggers: [{ trigger: "numeric_state", entity_id: cfg.pellet_entity, below }],
+      conditions: [],
+      actions,
+    };
+    const sig = hashOf(JSON.stringify(body));
+    body.description = `Créée par Glass Card (carte thermostat). Modifiez-la depuis la carte, pas ici. [glass:${sig}]`;
+    return { body, sig };
+  }
+
+  async _syncNotify() {
+    const cfg = this._config;
+    if (this._preview || !this._hass?.user?.is_admin || !cfg.pellet_entity || !this._hass.callApi) return;
+    const path = pelletAutomationPath(cfg.pellet_entity);
+    const want = this._notifyAutomation();
+    const key = `${path}:${want?.sig || "none"}`;
+    if (this._notifyKey === key) return;
+    this._notifyKey = key;
+    try {
+      let current = null;
+      try {
+        current = await this._hass.callApi("GET", path);
+      } catch (e) {
+        current = null; // pas encore créée
+      }
+      // Pas de notification demandée sur cette carte : on ne touche à rien (une autre carte du même
+      // poêle peut l'avoir). La suppression se fait depuis l'éditeur, quand on retire les destinataires.
+      if (!want) return;
+      if (current?.description?.includes(`[glass:${want.sig}]`)) return;
+      await this._hass.callApi("POST", path, want.body);
+    } catch (e) {
+      this._notifyKey = null;
+      console.warn("Glass Card : impossible de créer l'automatisation de notification", e);
+    }
   }
 }
 
@@ -2309,21 +2424,33 @@ const THERMO_SCHEMA = [
   { name: "show_pellet", selector: { boolean: {} } },
   APPEARANCE_SCHEMA[1],
 ];
+const pctField = (name) => ({ name, selector: { number: { min: 0, max: 100, step: 1, mode: "slider", unit_of_measurement: "%" } } });
+const rgbField = (name) => ({ name, selector: { color_rgb: {} } });
 const PELLET_SCHEMA = [
   { name: "pellet_entity", selector: { entity: { domain: ["sensor", "number", "input_number"] } } },
   { name: "pellet_max", selector: { number: { min: 1, max: 100000, step: 0.1, mode: "box" } } },
+  pairOf(pctField("pellet_warn"), pctField("pellet_low")),
+  pairOf(rgbField("pellet_color_ok"), rgbField("pellet_color_warn"), rgbField("pellet_color_low")),
+  { name: "pellet_notify", selector: { select: { multiple: true, mode: "list", options: [] } } },
+  pctField("pellet_notify_below"),
 ];
 
 class GlassThermostatCardEditor extends GlassBaseEditor {
   // Le choix du capteur n'apparaît que si la jauge est activée.
   get _schema() {
     if (!this._toForm(this._config || {}).show_pellet) return THERMO_SCHEMA;
+    const pellet = JSON.parse(JSON.stringify(PELLET_SCHEMA));
+    const notify = pellet.find((x) => x.name === "pellet_notify");
+    notify.selector.select.options = [
+      ...notifyTargets(this._hass).map((t) => ({ value: t, label: t.replace(/^mobile_app_/, "📱 ").replace(/_/g, " ") })),
+      { value: "persistent_notification", label: tr(this._hass, "notify_ha") },
+    ];
     const sch = [...THERMO_SCHEMA];
-    sch.splice(4, 0, ...PELLET_SCHEMA);
+    sch.splice(4, 0, ...pellet);
     return sch;
   }
   get _defaults() {
-    return { blur: 15, opacity: 10, show_modes: true, show_pellet: false };
+    return { blur: 15, opacity: 10, show_modes: true, show_pellet: false, ...PELLET_DEFAULTS };
   }
   // Config écrite en YAML avec seulement « pellet_entity » : la jauge est considérée active.
   _toForm(config) {
@@ -2331,12 +2458,30 @@ class GlassThermostatCardEditor extends GlassBaseEditor {
     return config;
   }
   _fromForm(value) {
+    this._dropNotify(value);
     if (!value.show_pellet) {
       delete value.show_pellet;
       delete value.pellet_entity;
       delete value.pellet_max;
+      delete value.pellet_notify;
+      for (const k of Object.keys(PELLET_DEFAULTS)) delete value[k];
+      return value;
     }
+    // Valeurs par défaut : on ne les écrit pas dans la config.
+    for (const [k, d] of Object.entries(PELLET_DEFAULTS)) {
+      if (JSON.stringify(value[k]) === JSON.stringify(d)) delete value[k];
+    }
+    if (Array.isArray(value.pellet_notify) && !value.pellet_notify.length) delete value.pellet_notify;
     return value;
+  }
+  // Destinataires retirés (ou jauge désactivée) : on supprime l'automatisation créée par la carte.
+  _dropNotify(value) {
+    const old = this._config || {};
+    const had = old.pellet_entity && [].concat(old.pellet_notify || []).length;
+    const has = value.show_pellet && value.pellet_entity === old.pellet_entity && [].concat(value.pellet_notify || []).length;
+    if (had && !has && this._hass?.user?.is_admin) {
+      this._hass.callApi("DELETE", pelletAutomationPath(old.pellet_entity)).catch(() => {});
+    }
   }
 }
 

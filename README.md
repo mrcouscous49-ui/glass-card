@@ -165,6 +165,22 @@ entity: climate.poele
 pellet_entity: sensor.niveau_granules
 ```
 
+Chaque bac est différent : les **seuils** (orange / rouge) et les **couleurs** de la jauge se règlent carte par carte.
+
+**Notification quand le bac se vide.** Choisissez un ou plusieurs appareils (« Envoyer une notification à ») et le niveau d'alerte : la carte crée elle-même une **automatisation Home Assistant** (« Glass Card · Granulés bas »). La notification part donc même quand personne n'a le tableau de bord ouvert, une fois à chaque passage sous le seuil. Changer les destinataires ou le seuil dans la carte met l'automatisation à jour ; retirer tous les destinataires la supprime. Réservé aux administrateurs (c'est en ouvrant le tableau de bord avec un compte admin que l'automatisation est créée).
+
+```yaml
+type: custom:glass-thermostat-card
+entity: climate.poele
+pellet_entity: sensor.niveau_granules
+pellet_warn: 50
+pellet_low: 25
+pellet_notify:
+  - mobile_app_iphone_arthur
+  - mobile_app_iphone_demma
+pellet_notify_below: 20
+```
+
 | Option | Type | Défaut | Description |
 |---|---|---|---|
 | `entity` | string | **obligatoire** | Une entité `climate.*` |
@@ -173,6 +189,10 @@ pellet_entity: sensor.niveau_granules
 | `pellet_entity` | string | aucun | Capteur de niveau de granulés : affiche une jauge à droite du cadran |
 | `pellet_max` | nombre | `100` | Valeur du capteur quand le réservoir est plein, si le capteur n'est pas en % (ex. 15 pour un capteur en kg) |
 | `show_pellet` | booléen | `true` si `pellet_entity` est rempli | Masquer la jauge sans retirer le capteur |
+| `pellet_warn` · `pellet_low` | nombre (%) | `40` · `15` | Seuils de la jauge : orange en dessous du premier, rouge (et clignotante) en dessous du second |
+| `pellet_color_ok` · `pellet_color_warn` · `pellet_color_low` | `[r, g, b]` | vert · orange · rouge | Couleurs de la jauge pour chaque niveau |
+| `pellet_notify` | liste | aucune | Où envoyer l'alerte : services `notify` (ex. `mobile_app_iphone_arthur`) et/ou `persistent_notification` |
+| `pellet_notify_below` | nombre (%) | `20` | Niveau sous lequel la notification part |
 | `blur`, `opacity` | | `15`, `10` | Comme pour les autres cartes |
 
 ## Glass Light Card
