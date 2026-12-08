@@ -165,6 +165,12 @@ entity: climate.poele
 pellet_entity: sensor.niveau_granules
 ```
 
+<p align="center">
+  <img src="images/pellet.jpg" alt="Glass Thermostat Card avec jauge de granulés" width="420">
+  &nbsp;
+  <img src="images/pellet-settings.jpg" alt="Réglages de la jauge de granulés" width="300">
+</p>
+
 Chaque bac est différent : les **seuils** (orange / rouge) et les **couleurs** de la jauge se règlent carte par carte.
 
 **Notification quand le bac se vide.** Choisissez un ou plusieurs appareils (« Envoyer une notification à ») et le niveau d'alerte : la carte crée elle-même une **automatisation Home Assistant** (« Glass Card · Granulés bas »). La notification part donc même quand personne n'a le tableau de bord ouvert, une fois à chaque passage sous le seuil. Changer les destinataires ou le seuil dans la carte met l'automatisation à jour ; retirer tous les destinataires la supprime. Réservé aux administrateurs (c'est en ouvrant le tableau de bord avec un compte admin que l'automatisation est créée).
