@@ -157,11 +157,22 @@ name: Poêle
 show_modes: true
 ```
 
+**Jauge de granulés (facultative).** Si vous avez un capteur de niveau de granulés (en %, ou en kg avec `pellet_max`), ajoutez-le et une jauge verticale apparaît à droite du cadran : verte au-dessus de 40 %, orange jusqu'à 15 %, rouge et clignotante en dessous. Un appui ouvre l'historique du capteur. Dans l'éditeur visuel : activez « Jauge de niveau de granulés » puis choisissez le capteur.
+
+```yaml
+type: custom:glass-thermostat-card
+entity: climate.poele
+pellet_entity: sensor.niveau_granules
+```
+
 | Option | Type | Défaut | Description |
 |---|---|---|---|
 | `entity` | string | **obligatoire** | Une entité `climate.*` |
 | `name` | string | nom de l'entité | Nom affiché |
 | `show_modes` | booléen | `true` | Boutons de mode sous le cadran (chauffage, arrêt…) |
+| `pellet_entity` | string | aucun | Capteur de niveau de granulés : affiche une jauge à droite du cadran |
+| `pellet_max` | nombre | `100` | Valeur du capteur quand le réservoir est plein, si le capteur n'est pas en % (ex. 15 pour un capteur en kg) |
+| `show_pellet` | booléen | `true` si `pellet_entity` est rempli | Masquer la jauge sans retirer le capteur |
 | `blur`, `opacity` | | `15`, `10` | Comme pour les autres cartes |
 
 ## Glass Light Card

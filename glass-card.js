@@ -7,7 +7,7 @@
  *  - capteurs (température, humidité…)     → tuile avec valeur
  */
 
-const VERSION = "0.8.0";
+const VERSION = "0.9.0";
 
 const TOGGLE_DOMAINS = [
   "switch",
@@ -41,6 +41,10 @@ const STRINGS = {
     required_grid: "Glass Grid Card : ajoutez au moins une entité (option « entities »)",
     required_climate: "Glass Thermostat Card : choisissez une entité climate (option « entity »)",
     show_modes: "Boutons de mode (chauffage / arrêt…)",
+    show_pellet: "Jauge de niveau de granulés",
+    pellet_entity: "Capteur de niveau de granulés",
+    pellet_max: "Valeur quand le réservoir est plein (si le capteur n'est pas en %)",
+    pellet: "Granulés",
     st_off: "Éteint",
     st_heating: "En chauffe",
     st_cooling: "Refroidit",
@@ -92,6 +96,10 @@ const STRINGS = {
     required_grid: "Glass Grid Card: add at least one entity (option \"entities\")",
     required_climate: "Glass Thermostat Card: please pick a climate entity (option \"entity\")",
     show_modes: "Mode buttons (heat / off…)",
+    show_pellet: "Pellet level gauge",
+    pellet_entity: "Pellet level sensor",
+    pellet_max: "Value when the hopper is full (if the sensor is not in %)",
+    pellet: "Pellets",
     st_off: "Off",
     st_heating: "Heating",
     st_cooling: "Cooling",
@@ -744,7 +752,56 @@ const THERMO_HOST_STYLE = `
     --mdc-icon-size: 14px;
     transition: background 0.5s ease, border-color 0.5s ease;
   }
+
+  /* Jauge de granulés, à droite du cadran */
+  .pellet {
+    position: absolute;
+    top: 48px;
+    right: 14px;
+    bottom: 20px;
+    z-index: 2;
+    width: 30px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    color: #fff;
+    --pellet: 52, 199, 89;
+    -webkit-tap-highlight-color: transparent;
+  }
+  :host([modes]) .pellet { bottom: 76px; }
+  .pellet ha-icon { --mdc-icon-size: 18px; color: rgb(var(--pellet)); transition: color 0.5s ease; }
+  .pellet .tube {
+    position: relative;
+    flex: 1;
+    width: 14px;
+    min-height: 40px;
+    border-radius: 7px;
+    overflow: hidden;
+    background: rgba(255, 255, 255, 0.15);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.2);
+  }
+  .pellet .level {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 0;
+    border-radius: 7px;
+    background: linear-gradient(to top, rgba(var(--pellet), 0.75), rgb(var(--pellet)));
+    box-shadow: 0 0 12px rgba(var(--pellet), 0.6);
+    transition: height 0.8s cubic-bezier(0.4, 0, 0.2, 1), background 0.5s ease, box-shadow 0.5s ease;
+  }
+  .pellet .pct { font-size: 12px; font-weight: 600; white-space: nowrap; }
+  .pellet.low .level { animation: pellet-low 1.6s ease-in-out infinite; }
+  @keyframes pellet-low {
+    50% { opacity: 0.45; }
+  }
 `;
+
+// Couleur de la jauge selon le niveau : vert, orange, rouge.
+const pelletColor = (pct) => (pct > 40 ? [52, 199, 89] : pct > 15 ? [255, 159, 10] : [255, 69, 58]);
 
 // Injecté dans le shadow DOM de la carte thermostat native.
 const THERMO_INNER_CSS = `
@@ -764,6 +821,10 @@ const THERMO_INNER_CSS = `
   }
   ha-icon-button {
     color: rgba(255, 255, 255, 0.8) !important;
+  }
+  /* Place pour la jauge de granulés : le cadran reste centré. */
+  :host([data-pellet]) .container {
+    padding-inline: 44px !important;
   }
 `;
 
@@ -795,8 +856,14 @@ class GlassThermostatCard extends HTMLElement {
     this.shadowRoot.innerHTML = `
       <style>${THERMO_HOST_STYLE}</style>
       <div class="chip"><ha-icon></ha-icon><span></span></div>
+      <div class="pellet" hidden><span class="pct"></span><div class="tube"><div class="level"></div></div><ha-icon icon="mdi:grain"></ha-icon></div>
       <div class="wrap"></div>
     `;
+    this._pellet = this.shadowRoot.querySelector(".pellet");
+    this._pellet.addEventListener("click", () => {
+      const id = this._config?.pellet_entity;
+      if (id) this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: id }, bubbles: true, composed: true }));
+    });
     this._chip = this.shadowRoot.querySelector(".chip");
     this._chipIcon = this._chip.querySelector("ha-icon");
     this._chipText = this._chip.querySelector("span");
@@ -872,6 +939,7 @@ class GlassThermostatCard extends HTMLElement {
     this._wrap.appendChild(card);
     this._inner = card;
     this._injectStyle(card);
+    this._update();
   }
 
   async _injectStyle(card) {
@@ -899,6 +967,28 @@ class GlassThermostatCard extends HTMLElement {
     this.style.setProperty("--gc-opacity", String(Number(this._config.opacity) / 100));
     this._chipIcon.icon = s.icon;
     this._chipText.textContent = tr(this._hass, `st_${status}`);
+    this._updatePellet();
+  }
+
+  // Jauge facultative : affichée seulement si un capteur de niveau est choisi.
+  _updatePellet() {
+    const cfg = this._config;
+    const on = cfg.show_pellet !== false && !!cfg.pellet_entity;
+    this._pellet.hidden = !on;
+    this.toggleAttribute("modes", !!this._innerConfig().features);
+    this._inner?.toggleAttribute("data-pellet", on);
+    if (!on) return;
+    const st = this._hass.states[cfg.pellet_entity];
+    const raw = Number(st?.state);
+    const unit = st?.attributes?.unit_of_measurement;
+    const max = Number(cfg.pellet_max) || 100;
+    const ok = st && Number.isFinite(raw);
+    const pct = ok ? Math.round(Math.min(100, Math.max(0, unit === "%" ? raw : (raw / max) * 100))) : 0;
+    this._pellet.style.setProperty("--pellet", pelletColor(pct).join(", "));
+    this._pellet.querySelector(".level").style.height = `${pct}%`;
+    this._pellet.querySelector(".pct").textContent = ok ? `${pct} %` : "—";
+    this._pellet.classList.toggle("low", ok && pct <= 15);
+    this._pellet.title = `${tr(this._hass, "pellet")} : ${ok ? `${pct} %` : "—"}`;
   }
 }
 
@@ -2216,15 +2306,37 @@ const THERMO_SCHEMA = [
   { name: "entity", required: true, selector: { entity: { domain: "climate" } } },
   { name: "name", selector: { text: {} } },
   { name: "show_modes", selector: { boolean: {} } },
+  { name: "show_pellet", selector: { boolean: {} } },
   APPEARANCE_SCHEMA[1],
+];
+const PELLET_SCHEMA = [
+  { name: "pellet_entity", selector: { entity: { domain: ["sensor", "number", "input_number"] } } },
+  { name: "pellet_max", selector: { number: { min: 1, max: 100000, step: 0.1, mode: "box" } } },
 ];
 
 class GlassThermostatCardEditor extends GlassBaseEditor {
+  // Le choix du capteur n'apparaît que si la jauge est activée.
   get _schema() {
-    return THERMO_SCHEMA;
+    if (!this._toForm(this._config || {}).show_pellet) return THERMO_SCHEMA;
+    const sch = [...THERMO_SCHEMA];
+    sch.splice(4, 0, ...PELLET_SCHEMA);
+    return sch;
   }
   get _defaults() {
-    return { blur: 15, opacity: 10, show_modes: true };
+    return { blur: 15, opacity: 10, show_modes: true, show_pellet: false };
+  }
+  // Config écrite en YAML avec seulement « pellet_entity » : la jauge est considérée active.
+  _toForm(config) {
+    if (config.pellet_entity && config.show_pellet === undefined) return { ...config, show_pellet: true };
+    return config;
+  }
+  _fromForm(value) {
+    if (!value.show_pellet) {
+      delete value.show_pellet;
+      delete value.pellet_entity;
+      delete value.pellet_max;
+    }
+    return value;
   }
 }
 
